@@ -444,66 +444,200 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
   };
 
   window.adminFetchFightVideos = async function() {
-    let data = null;
+    let cloudVideos = null;
+    let cloudDeleted = null;
+
     if(db){
       try {
         const snap = await get(ref(db, 'fight_videos'));
-        if(snap.exists()) data = snap.val();
+        if(snap.exists()) cloudVideos = snap.val();
+      }catch(e){}
+      try {
+        const delSnap = await get(ref(db, 'fight_videos_deleted'));
+        if(delSnap.exists()) cloudDeleted = delSnap.val();
       }catch(e){}
     }
-    if(!data){
+
+    if(!cloudVideos){
       try {
         const res = await fetch(`${RTDB_BASE}/fight_videos.json`);
-        data = await res.json();
+        if(res.ok){
+          const json = await res.json();
+          if(json && !json.error) cloudVideos = json;
+        }
       }catch(e){}
     }
-    if(!data || Object.keys(data).length === 0){
-      const local = JSON.parse(localStorage.getItem('ufc_mania_fight_videos') || 'null');
-      if(local && local.length) return local;
-      return DEFAULT_FIGHT_VIDEOS;
+
+    if(!cloudDeleted){
+      try {
+        const res = await fetch(`${RTDB_BASE}/fight_videos_deleted.json`);
+        if(res.ok){
+          const json = await res.json();
+          if(json && !json.error) cloudDeleted = json;
+        }
+      }catch(e){}
     }
-    const list = Object.keys(data).map(k => ({ id: k, ...data[k] }));
-    list.sort((a,b) => (b.createdAtEpoch||0) - (a.createdAtEpoch||0));
-    return list;
+
+    let localDeleted = [];
+    try {
+      const parsedDel = JSON.parse(localStorage.getItem('ufc_mania_deleted_fight_ids') || '[]');
+      if(Array.isArray(parsedDel)) localDeleted = parsedDel;
+    }catch(e){}
+
+    const cloudDeletedIds = cloudDeleted && typeof cloudDeleted === 'object'
+      ? Object.keys(cloudDeleted).filter(k => cloudDeleted[k])
+      : [];
+    const deletedSet = new Set([...localDeleted.map(String), ...cloudDeletedIds.map(String)]);
+    const allDeletedIds = [...deletedSet];
+
+    try {
+      localStorage.setItem('ufc_mania_deleted_fight_ids', JSON.stringify(allDeletedIds));
+    }catch(e){}
+
+    // Build unified list from base (local/defaults) + cloud custom entries, minus deleted IDs
+    const currentLocal = typeof window.getFightVideosList === 'function' ? window.getFightVideosList() : [];
+    const byIdMap = new Map();
+
+    // Cloud items first (newest custom additions first)
+    if(cloudVideos && typeof cloudVideos === 'object'){
+      const cloudList = Object.keys(cloudVideos)
+        .filter(k => cloudVideos[k] && typeof cloudVideos[k] === 'object' && cloudVideos[k].title)
+        .map(k => ({ id: k, ...cloudVideos[k] }))
+        .sort((a,b) => (b.createdAtEpoch||0) - (a.createdAtEpoch||0));
+      for(const v of cloudList){
+        if(!deletedSet.has(String(v.id))) byIdMap.set(String(v.id), v);
+      }
+    }
+
+    // Preserve local/default non-deleted items (e.g. defaults not pushed to RTDB or local files)
+    for(const v of currentLocal){
+      if(v && v.id && !deletedSet.has(String(v.id)) && !byIdMap.has(String(v.id))){
+        byIdMap.set(String(v.id), v);
+      }
+    }
+
+    const merged = Array.from(byIdMap.values());
+    window._fightVideosCache = merged;
+    try {
+      localStorage.setItem('ufc_mania_fight_videos', JSON.stringify(merged));
+      localStorage.setItem('ufc_mania_fight_videos_init', '1');
+    }catch(e){}
+    return merged;
   };
 
   window.adminSaveFightVideo = async function(video) {
+    const vidKey = String(video.id || ('fight_' + Date.now()));
+    const payload = { ...video, id: vidKey, updatedAt: Date.now() };
+
+    const currentList = typeof window.getFightVideosList === 'function' ? [...window.getFightVideosList()] : [];
+    const idx = currentList.findIndex(v => String(v.id) === vidKey);
+    if(idx >= 0) currentList[idx] = payload;
+    else currentList.unshift(payload);
+
+    window._fightVideosCache = currentList;
     try {
-      const vidKey = video.id || ('fight_' + Date.now());
-      const payload = { ...video, id: vidKey, updatedAt: Date.now() };
-      if(db){
-        await set(ref(db, `fight_videos/${vidKey}`), payload);
+      localStorage.setItem('ufc_mania_fight_videos', JSON.stringify(currentList));
+      localStorage.setItem('ufc_mania_fight_videos_init', '1');
+      const delIds = JSON.parse(localStorage.getItem('ufc_mania_deleted_fight_ids') || '[]');
+      if(Array.isArray(delIds) && delIds.includes(vidKey)){
+        localStorage.setItem('ufc_mania_deleted_fight_ids', JSON.stringify(delIds.filter(id => id !== vidKey)));
       }
-      await fetch(`${RTDB_BASE}/fight_videos/${vidKey}.json`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const cached = JSON.parse(localStorage.getItem('ufc_mania_fight_videos') || '[]');
-      const idx = cached.findIndex(v => v.id === vidKey);
-      if(idx >= 0) cached[idx] = payload;
-      else cached.unshift(payload);
-      localStorage.setItem('ufc_mania_fight_videos', JSON.stringify(cached));
-      if(typeof localFightVideosCache !== 'undefined') localFightVideosCache = cached;
-      return payload;
     }catch(e){
-      console.error("Save fight video failed:", e);
-      throw e;
+      console.warn("Local storage fight save warning:", e);
     }
+
+    // Best-effort Firebase sync (don't fail local save if RTDB rules reject fight_videos)
+    try {
+      let sdkSaved = false;
+      if(db){
+        try {
+          await set(ref(db, `fight_videos/${vidKey}`), payload);
+          await remove(ref(db, `fight_videos_deleted/${vidKey}`)).catch(()=>{});
+          sdkSaved = true;
+        }catch(sdkErr){
+          console.warn("[Firebase RTDB] SDK fight save failed, trying REST:", sdkErr?.message || sdkErr);
+        }
+      }
+      if(!sdkSaved){
+        await fetch(`${RTDB_BASE}/fight_videos/${encodeURIComponent(vidKey)}.json`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        }).catch(()=>{});
+        await fetch(`${RTDB_BASE}/fight_videos_deleted/${encodeURIComponent(vidKey)}.json`, { method: 'DELETE' }).catch(()=>{});
+      }
+    }catch(e){
+      console.warn("Cloud fight save warning:", e);
+    }
+    return payload;
   };
 
   window.adminDeleteFightVideo = async function(videoKey) {
+    const keyStr = String(videoKey);
+    const currentList = typeof window.getFightVideosList === 'function' ? [...window.getFightVideosList()] : [];
+    const filtered = currentList.filter(v => String(v.id) !== keyStr);
+
+    window._fightVideosCache = filtered;
     try {
-      if(db) await remove(ref(db, `fight_videos/${videoKey}`));
-      await fetch(`${RTDB_BASE}/fight_videos/${videoKey}.json`, { method: 'DELETE' });
-      const cached = JSON.parse(localStorage.getItem('ufc_mania_fight_videos') || '[]');
-      const filtered = cached.filter(v => v.id !== videoKey);
       localStorage.setItem('ufc_mania_fight_videos', JSON.stringify(filtered));
-      if(typeof localFightVideosCache !== 'undefined') localFightVideosCache = filtered;
+      localStorage.setItem('ufc_mania_fight_videos_init', '1');
+      const delIds = JSON.parse(localStorage.getItem('ufc_mania_deleted_fight_ids') || '[]');
+      const nextDel = Array.isArray(delIds) ? delIds : [];
+      if(!nextDel.includes(keyStr)) nextDel.push(keyStr);
+      localStorage.setItem('ufc_mania_deleted_fight_ids', JSON.stringify(nextDel));
     }catch(e){
-      console.error("Delete fight video failed:", e);
-      throw e;
+      console.warn("Local storage fight delete warning:", e);
     }
+
+    // Best-effort Firebase sync (remove item & record deleted default ID so it never comes back on refresh)
+    try {
+      let sdkDeleted = false;
+      if(db){
+        try {
+          await remove(ref(db, `fight_videos/${keyStr}`));
+          await set(ref(db, `fight_videos_deleted/${keyStr}`), true);
+          sdkDeleted = true;
+        }catch(sdkErr){
+          console.warn("[Firebase RTDB] SDK fight delete failed, trying REST:", sdkErr?.message || sdkErr);
+        }
+      }
+      if(!sdkDeleted){
+        await fetch(`${RTDB_BASE}/fight_videos/${encodeURIComponent(keyStr)}.json`, { method: 'DELETE' }).catch(()=>{});
+        await fetch(`${RTDB_BASE}/fight_videos_deleted/${encodeURIComponent(keyStr)}.json`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(true)
+        }).catch(()=>{});
+      }
+    }catch(e){
+      console.warn("Cloud fight delete warning:", e);
+    }
+    return filtered;
+  };
+
+  window.adminRestoreDefaultFightVideos = async function(defaultsList) {
+    const defaults = Array.isArray(defaultsList) ? defaultsList : [];
+    const currentList = typeof window.getFightVideosList === 'function' ? [...window.getFightVideosList()] : [];
+    const existingIds = new Set(currentList.map(v => String(v.id)));
+    const restored = [...currentList];
+    defaults.forEach(d => {
+      if(d && d.id && !existingIds.has(String(d.id))) restored.push(d);
+    });
+
+    window._fightVideosCache = restored;
+    try {
+      localStorage.setItem('ufc_mania_fight_videos', JSON.stringify(restored));
+      localStorage.setItem('ufc_mania_fight_videos_init', '1');
+      localStorage.setItem('ufc_mania_deleted_fight_ids', '[]');
+    }catch(e){}
+
+    try {
+      if(db){
+        await remove(ref(db, 'fight_videos_deleted')).catch(()=>{});
+      }
+      await fetch(`${RTDB_BASE}/fight_videos_deleted.json`, { method: 'DELETE' }).catch(()=>{});
+    }catch(e){}
+    return restored;
   };
 
   window.adminUpdateUserStatus = async function(uid, newStatus) {
@@ -5048,21 +5182,46 @@ const DEFAULT_FIGHT_VIDEOS = [
   }
 ];
 
-// In-memory / localStorage cache for fight videos
-let localFightVideosCache = null;
+// In-memory / localStorage cache for fight videos (shared cleanly on window)
+window._fightVideosCache = null;
+
+function getDeletedFightIds() {
+  try {
+    const raw = JSON.parse(localStorage.getItem('ufc_mania_deleted_fight_ids') || '[]');
+    return Array.isArray(raw) ? raw.map(String) : [];
+  } catch(e) {
+    return [];
+  }
+}
 
 function getFightVideosList() {
-  if (localFightVideosCache && localFightVideosCache.length) return localFightVideosCache;
+  if (Array.isArray(window._fightVideosCache)) return window._fightVideosCache;
+  const deletedIds = getDeletedFightIds();
+  const isInit = localStorage.getItem('ufc_mania_fight_videos_init') === '1';
+
   try {
-    const stored = JSON.parse(localStorage.getItem('ufc_mania_fight_videos') || 'null');
-    if (stored && Array.isArray(stored) && stored.length > 0) {
-      localFightVideosCache = stored;
-      return localFightVideosCache;
+    const raw = localStorage.getItem('ufc_mania_fight_videos');
+    if (raw !== null) {
+      const stored = JSON.parse(raw);
+      if (Array.isArray(stored)) {
+        // Respect empty array only when intentionally initialized (or all defaults were deleted)
+        if (stored.length > 0 || isInit || deletedIds.length >= DEFAULT_FIGHT_VIDEOS.length) {
+          window._fightVideosCache = stored.filter(v => v && v.id && !deletedIds.includes(String(v.id)));
+          return window._fightVideosCache;
+        }
+      }
     }
   } catch(e){}
-  localFightVideosCache = [...DEFAULT_FIGHT_VIDEOS];
-  return localFightVideosCache;
+
+  const seeded = DEFAULT_FIGHT_VIDEOS.filter(v => !deletedIds.includes(String(v.id)));
+  window._fightVideosCache = seeded;
+  try {
+    localStorage.setItem('ufc_mania_fight_videos', JSON.stringify(seeded));
+    localStorage.setItem('ufc_mania_fight_videos_init', '1');
+  } catch(e){}
+  return window._fightVideosCache;
 }
+window.getFightVideosList = getFightVideosList;
 
 function extractVideoEmbedUrl(url) {
   if (!url) return '';
@@ -5415,11 +5574,11 @@ function renderFightsStream(queryStr) {
     </div>
 
     <!-- Empty State -->
-    <div id="fightVideosEmptyState" style="display:none;text-align:center;padding:60px 20px;background:var(--surface);border:1px solid var(--line);border-radius:14px;margin-top:24px;">
+    <div id="fightVideosEmptyState" style="display:${allVideos.length === 0 ? 'block' : 'none'};text-align:center;padding:60px 20px;background:var(--surface);border:1px solid var(--line);border-radius:14px;margin-top:24px;">
       <div style="font-size:42px;margin-bottom:12px;">🎬</div>
-      <h3 style="font-family:'Oswald',sans-serif;font-size:22px;color:var(--white);margin-bottom:6px;">No Fight Videos Found</h3>
-      <p style="color:var(--muted);font-size:14px;max-width:400px;margin:0 auto 16px;">We couldn't find any fight videos matching your search. Try adjusting your query or filter.</p>
-      <button onclick="clearFightSearch()" class="btn btn-primary" style="font-size:13px;padding:8px 16px;">Reset Filters</button>
+      <h3 style="font-family:'Oswald',sans-serif;font-size:22px;color:var(--white);margin-bottom:6px;">${allVideos.length === 0 ? 'No Fight Videos Available' : 'No Fight Videos Found'}</h3>
+      <p style="color:var(--muted);font-size:14px;max-width:400px;margin:0 auto 16px;">${allVideos.length === 0 ? 'There are currently no fight replays published in the catalog.' : "We couldn't find any fight videos matching your search. Try adjusting your query or filter."}</p>
+      ${allVideos.length > 0 ? `<button onclick="clearFightSearch()" class="btn btn-primary" style="font-size:13px;padding:8px 16px;">Reset Filters</button>` : ''}
     </div>
   </section>`;
 
@@ -5428,6 +5587,15 @@ function renderFightsStream(queryStr) {
       const el = document.getElementById('cinemaTheaterSection');
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }, 80);
+  } else if (!window._fightsCloudSynced && window.adminFetchFightVideos) {
+    window._fightsCloudSynced = true;
+    const prevIds = allVideos.map(v => String(v.id)).join(',');
+    window.adminFetchFightVideos().then(synced => {
+      const nextIds = (synced || []).map(v => String(v.id)).join(',');
+      if (nextIds !== prevIds && window.location.pathname.replace(/\/$/, '') === '/fights') {
+        renderFightsStream(queryStr);
+      }
+    }).catch(()=>{});
   }
 }
 
@@ -5506,6 +5674,7 @@ window.renderFightVideosTab = function() {
   if (!box) return;
 
   const videos = getFightVideosList();
+  const hasMissingDefaults = DEFAULT_FIGHT_VIDEOS.some(d => !videos.some(v => String(v.id) === String(d.id)));
 
   box.innerHTML = `
   <div class="adminCard">
@@ -5518,8 +5687,9 @@ window.renderFightVideosTab = function() {
           Add, edit, and upload fight videos with YouTube/Embed links or direct .mp4 video files. Only logged-in members can stream these replays.
         </p>
       </div>
-      <div>
-        <button onclick="openAddFightVideoModal()" class="btn btn-primary" style="padding:9px 18px;font-size:13px;font-weight:700;">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        ${hasMissingDefaults && videos.length ? `<button type="button" onclick="handleAdminRestoreDefaultFights()" class="btn btn-ghost" style="padding:8px 14px;font-size:12.5px;">↺ Restore Default Fights</button>` : ''}
+        <button type="button" onclick="openAddFightVideoModal()" class="btn btn-primary" style="padding:9px 18px;font-size:13px;font-weight:700;">
           + Add New Fight Video 🎬
         </button>
       </div>
@@ -5559,7 +5729,10 @@ window.renderFightVideosTab = function() {
           </tr>
         </thead>
         <tbody>
-          ${videos.map(v => `
+          ${videos.length ? videos.map(v => {
+            const safeId = String(v.id || '').replace(/"/g, '&quot;');
+            const safeTitle = String(v.title || 'this fight').replace(/"/g, '&quot;');
+            return `
             <tr>
               <td>
                 <div style="width:70px;height:42px;border-radius:6px;overflow:hidden;background:#12151b;border:1px solid rgba(255,255,255,0.1);">
@@ -5586,18 +5759,47 @@ window.renderFightVideosTab = function() {
               </td>
               <td style="text-align:right;">
                 <div style="display:inline-flex;gap:8px;">
-                  <button onclick="playFightVideo('${v.id}')" class="btn btn-ghost" style="padding:6px 10px;font-size:12px;" title="Stream Video">
+                  <button type="button" onclick="playFightVideo(this.getAttribute('data-vid'))" data-vid="${safeId}" class="btn btn-ghost" style="padding:6px 10px;font-size:12px;" title="Stream Video">
                     ▶ Play
                   </button>
-                  <button onclick="handleAdminDeleteFight('${v.id}')" class="btn btn-ghost" style="padding:6px 10px;font-size:12px;color:var(--loss);border-color:rgba(239,68,68,0.3);" title="Delete Video">
-                    🗑️
+                  <button type="button" onclick="openDeleteFightConfirmModal(this.getAttribute('data-vid'), this.getAttribute('data-title'))" data-vid="${safeId}" data-title="${safeTitle}" class="btn btn-ghost" style="padding:6px 10px;font-size:12px;color:var(--loss);border-color:rgba(239,68,68,0.3);" title="Delete Video">
+                    🗑️ Delete
                   </button>
                 </div>
               </td>
+            </tr>`;
+          }).join('') : `
+            <tr>
+              <td colspan="6" style="text-align:center;padding:42px 20px;">
+                <div style="font-size:34px;margin-bottom:8px;">🎬</div>
+                <div style="font-weight:700;color:var(--white);font-size:16px;margin-bottom:6px;">No Fight Videos in Catalog</div>
+                <div style="font-size:13px;color:var(--muted);margin-bottom:16px;">All fight videos have been removed. Add a new fight video or restore the default UFC library.</div>
+                <div style="display:inline-flex;gap:10px;flex-wrap:wrap;justify-content:center;">
+                  <button type="button" onclick="openAddFightVideoModal()" class="btn btn-primary" style="padding:8px 16px;font-size:12.5px;">+ Add Fight Video</button>
+                  <button type="button" onclick="handleAdminRestoreDefaultFights()" class="btn btn-ghost" style="padding:8px 16px;font-size:12.5px;">↺ Restore Default Fights</button>
+                </div>
+              </td>
             </tr>
-          `).join('')}
+          `}
         </tbody>
       </table>
+    </div>
+  </div>
+
+  <!-- In-Page Delete Fight Confirmation Modal (Works in all browsers & previews) -->
+  <div id="deleteFightConfirmModal" class="authModal hidden" role="dialog" aria-modal="true" style="display:none;">
+    <div class="authModalOverlay" onclick="closeDeleteFightConfirmModal()"></div>
+    <div class="authModalContent" style="max-width:420px;padding:26px;text-align:center;">
+      <button type="button" class="authModalClose" onclick="closeDeleteFightConfirmModal()">&times;</button>
+      <div style="width:56px;height:56px;border-radius:50%;background:rgba(239,68,68,0.14);border:1px solid rgba(239,68,68,0.35);display:inline-flex;align-items:center;justify-content:center;font-size:26px;margin-bottom:14px;">🗑️</div>
+      <h3 style="font-family:'Oswald',sans-serif;font-size:22px;color:var(--white);margin:0 0 8px;">DELETE FIGHT VIDEO?</h3>
+      <p style="color:var(--muted);font-size:13.5px;line-height:1.5;margin:0 0 18px;">
+        Are you sure you want to delete <b id="deleteFightTargetTitle" style="color:var(--white);">this fight</b> from the catalog?
+      </p>
+      <div style="display:flex;gap:10px;justify-content:center;">
+        <button type="button" onclick="closeDeleteFightConfirmModal()" class="btn btn-ghost" style="padding:9px 18px;font-size:13px;">Cancel</button>
+        <button type="button" id="confirmDeleteFightBtn" onclick="executeConfirmedFightDelete()" class="btn btn-primary" style="padding:9px 20px;font-size:13px;background:#c9372c;border-color:#c9372c;font-weight:700;">Yes, Delete Fight</button>
+      </div>
     </div>
   </div>
 
@@ -5839,11 +6041,13 @@ window.handleAdminSaveFight = async function(e) {
     if (window.adminSaveFightVideo) {
       await window.adminSaveFightVideo(newVid);
     } else {
-      const list = getFightVideosList();
+      const list = [...getFightVideosList()];
       list.unshift(newVid);
       localStorage.setItem('ufc_mania_fight_videos', JSON.stringify(list));
-      localFightVideosCache = list;
+      localStorage.setItem('ufc_mania_fight_videos_init', '1');
+      window._fightVideosCache = list;
     }
+    pendingAdminVideoBlob = null;
     showToast('Fight video added successfully! Live for all members.', 'success');
     closeAddFightVideoModal();
     renderFightVideosTab();
@@ -5853,21 +6057,87 @@ window.handleAdminSaveFight = async function(e) {
   }
 };
 
-window.handleAdminDeleteFight = async function(videoId) {
-  if (!confirm('Are you sure you want to remove this fight video from the catalog?')) return;
+let pendingDeleteFightId = null;
+
+window.openDeleteFightConfirmModal = function(videoId, title) {
+  pendingDeleteFightId = videoId;
+  const titleEl = document.getElementById('deleteFightTargetTitle');
+  if (titleEl) titleEl.textContent = title ? `"${title}"` : 'this fight video';
+  const modal = document.getElementById('deleteFightConfirmModal');
+  if (modal) {
+    modal.classList.remove('hidden');
+    modal.style.display = 'flex';
+  }
+};
+
+window.closeDeleteFightConfirmModal = function() {
+  pendingDeleteFightId = null;
+  const modal = document.getElementById('deleteFightConfirmModal');
+  if (modal) {
+    modal.classList.add('hidden');
+    modal.style.display = 'none';
+  }
+};
+
+window.executeConfirmedFightDelete = async function() {
+  const videoId = pendingDeleteFightId;
+  if (!videoId) return;
+  const btn = document.getElementById('confirmDeleteFightBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Deleting...';
+  }
   try {
-    if (window.adminDeleteFightVideo) {
-      await window.adminDeleteFightVideo(videoId);
-    } else {
-      let list = getFightVideosList().filter(v => v.id !== videoId);
-      localStorage.setItem('ufc_mania_fight_videos', JSON.stringify(list));
-      localFightVideosCache = list;
+    await window.handleAdminDeleteFight(videoId, true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Yes, Delete Fight';
     }
-    showToast('Fight video deleted.', 'info');
+    closeDeleteFightConfirmModal();
+  }
+};
+
+window.handleAdminDeleteFight = async function(videoId, skipNativeConfirm = false) {
+  if (!skipNativeConfirm && !confirm('Are you sure you want to remove this fight video from the catalog?')) return;
+  try {
+    const keyStr = String(videoId);
+    if (window.adminDeleteFightVideo) {
+      await window.adminDeleteFightVideo(keyStr);
+    } else {
+      const list = getFightVideosList().filter(v => String(v.id) !== keyStr);
+      localStorage.setItem('ufc_mania_fight_videos', JSON.stringify(list));
+      localStorage.setItem('ufc_mania_fight_videos_init', '1');
+      const delIds = getDeletedFightIds();
+      if (!delIds.includes(keyStr)) delIds.push(keyStr);
+      localStorage.setItem('ufc_mania_deleted_fight_ids', JSON.stringify(delIds));
+      window._fightVideosCache = list;
+    }
+    showToast('Fight video deleted successfully.', 'success');
     renderFightVideosTab();
   } catch(err) {
     console.error('Delete fight failed:', err);
     showToast('Could not delete fight video: ' + err.message, 'error');
+  }
+};
+
+window.handleAdminRestoreDefaultFights = async function() {
+  try {
+    if (window.adminRestoreDefaultFightVideos) {
+      await window.adminRestoreDefaultFightVideos(DEFAULT_FIGHT_VIDEOS);
+    } else {
+      const current = getFightVideosList();
+      const ids = new Set(current.map(v => String(v.id)));
+      const merged = [...current, ...DEFAULT_FIGHT_VIDEOS.filter(d => !ids.has(String(d.id)))];
+      localStorage.setItem('ufc_mania_fight_videos', JSON.stringify(merged));
+      localStorage.setItem('ufc_mania_fight_videos_init', '1');
+      localStorage.setItem('ufc_mania_deleted_fight_ids', '[]');
+      window._fightVideosCache = merged;
+    }
+    showToast('Default UFC fight library restored.', 'success');
+    renderFightVideosTab();
+  } catch(err) {
+    showToast('Could not restore defaults: ' + err.message, 'error');
   }
 };
 
@@ -7427,6 +7697,15 @@ async function loadAdminDashboardData(){
       adminCachedUsers.push(activeU);
     }
   } catch(err){}
+
+  // 3. Sync Fight Videos from Firebase Realtime DB (respecting deleted IDs)
+  try {
+    if(window.adminFetchFightVideos){
+      await window.adminFetchFightVideos();
+    }
+  } catch(e) {
+    console.warn("Could not fetch remote Firebase fight videos:", e);
+  }
 
   // Update Top Stats
   const statOrders = document.getElementById('statOrders');
