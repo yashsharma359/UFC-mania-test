@@ -57,10 +57,12 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
 <!-- Firebase App, Auth & Realtime Database SDKs (v10 Modular via CDN + Direct REST fallback) -->
 <script type="module">
   import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-  import { getDatabase, ref, set, push, get, child, update, remove } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+  import { getDatabase, ref, set, push, get, child, update, remove, query, orderByChild, equalTo } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
   import { getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, onAuthStateChanged, sendPasswordResetEmail, updateProfile } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 
   const RTDB_BASE = "https://ufc-mania-1-default-rtdb.firebaseio.com";
+  const ADMIN_EMAIL = "ys3517859@gmail.com";
+  window.ADMIN_EMAIL = ADMIN_EMAIL;
 
   const firebaseConfig = {
     apiKey: "AIzaSyALBGCAWwDAofWh1dcH_pEl022_k_HqCZ4",
@@ -88,13 +90,31 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
     window._firebaseConnected = false;
   }
 
+  function isAdminUser() {
+    return !!(auth && auth.currentUser && auth.currentUser.email && auth.currentUser.email.toLowerCase() === ADMIN_EMAIL);
+  }
+
+  async function rtdbUrl(path, extraParams = '') {
+    let authParam = '';
+    try {
+      if (auth && auth.currentUser) {
+        const token = await auth.currentUser.getIdToken();
+        if (token) authParam = `auth=${encodeURIComponent(token)}`;
+      }
+    } catch (e) {}
+    const qs = [extraParams, authParam].filter(Boolean).join('&');
+    return `${RTDB_BASE}/${path}.json${qs ? '?' + qs : ''}`;
+  }
+
   // Current active user state
   window._currentUser = null;
   window._currentUserProfile = null;
+  window._firebaseAuthReady = !auth;
 
   if(auth){
     onAuthStateChanged(auth, async (user) => {
       window._currentUser = user;
+      window._firebaseAuthReady = true;
       if(user){
         try {
           let profile = null;
@@ -106,45 +126,58 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
           }
           if(!profile){
             try {
-              const res = await fetch(`${RTDB_BASE}/users/${user.uid}.json`);
-              profile = await res.json();
+              const res = await fetch(await rtdbUrl(`users/${user.uid}`));
+              if(res.ok){
+                const json = await res.json();
+                if(json && !json.error) profile = json;
+              }
             }catch(e){}
           }
           if(profile){
             window._currentUserProfile = profile;
           } else {
+            const isAdm = user.email && user.email.toLowerCase() === ADMIN_EMAIL;
             const basic = {
               uid: user.uid,
               email: user.email,
               displayName: user.displayName || user.email.split('@')[0],
               phone: '',
               status: 'active',
-              role: 'customer',
+              role: isAdm ? 'admin' : 'customer',
               totalOrders: 0,
               totalSpent: 0,
               createdAt: Date.now(),
               address: {}
             };
             if(db) set(ref(db, `users/${user.uid}`), basic).catch(()=>{});
-            fetch(`${RTDB_BASE}/users/${user.uid}.json`, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(basic) }).catch(()=>{});
+            rtdbUrl(`users/${user.uid}`).then(url => fetch(url, { method: 'PUT', headers: {'Content-Type':'application/json'}, body: JSON.stringify(basic) })).catch(()=>{});
             window._currentUserProfile = basic;
           }
+          try {
+            localStorage.setItem('ufc_mania_active_user', JSON.stringify(window._currentUserProfile || { uid: user.uid, email: user.email, displayName: user.displayName }));
+          } catch(e){}
         } catch(e) {
           console.warn("[Firebase] Error fetching user profile:", e);
           window._currentUserProfile = { uid: user.uid, email: user.email, displayName: user.displayName || user.email };
         }
       } else {
         window._currentUserProfile = null;
+        try { localStorage.removeItem('ufc_mania_active_user'); } catch(e){}
       }
       if(typeof updateNavAuthUI === 'function') updateNavAuthUI();
       if(user && typeof closeAuthModal === 'function') closeAuthModal();
+      const cleanPathNow = (window.location.pathname || '/').replace(/\/+$/, '') || '/';
       if(user && window._postAuthRedirect === 'checkout' && typeof getCart === 'function' && getCart().length > 0){
         window._postAuthRedirect = null;
         if(typeof navigateTo === 'function') navigateTo('checkout');
-      } else if((window._currentPage === 'account' || location.hash === '#/account') && typeof renderAccountPage === 'function'){
+      } else if(cleanPathNow === '/admin' && typeof renderAdminPanel === 'function'){
+        renderAdminPanel();
+      } else if((cleanPathNow === '/account' || window._currentPage === 'account' || location.hash === '#/account') && typeof renderAccountPage === 'function'){
         renderAccountPage();
-      } else if(window._currentPage === 'checkout' && typeof renderCheckout === 'function'){
+      } else if((cleanPathNow === '/checkout' || window._currentPage === 'checkout') && typeof renderCheckout === 'function'){
         renderCheckout();
+      } else if((cleanPathNow === '/fights' || cleanPathNow === '/stream' || cleanPathNow === '/videos') && typeof renderFightsStream === 'function'){
+        renderFightsStream(window.location.search);
       }
     });
   }
@@ -157,6 +190,7 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
     if(displayName){
       try { await updateProfile(user, { displayName }); }catch(e){}
     }
+    const isAdm = email && email.trim().toLowerCase() === ADMIN_EMAIL;
     const profile = {
       uid: user.uid,
       email: user.email,
@@ -164,26 +198,24 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
       phone: phone || '',
       address: address || {},
       status: 'active',
-      role: 'customer',
+      role: isAdm ? 'admin' : 'customer',
       totalOrders: 0,
       totalSpent: 0,
       createdAt: Date.now(),
       createdAtStr: new Date().toISOString()
     };
+    let profileWritten = false;
     try {
       if(db){
         await set(ref(db, `users/${user.uid}`), profile);
-      } else {
-        await fetch(`${RTDB_BASE}/users/${user.uid}.json`, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(profile)
-        });
+        profileWritten = true;
       }
     } catch(err) {
       console.warn("RTDB set failed, trying REST fallback:", err);
+    }
+    if(!profileWritten){
       try {
-        await fetch(`${RTDB_BASE}/users/${user.uid}.json`, {
+        await fetch(await rtdbUrl(`users/${user.uid}`), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(profile)
@@ -192,6 +224,7 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
     }
     window._currentUser = user;
     window._currentUserProfile = profile;
+    try { localStorage.setItem('ufc_mania_active_user', JSON.stringify(profile)); } catch(e){}
     return user;
   };
 
@@ -199,6 +232,7 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
     if(!auth) throw new Error("Firebase Auth is not initialized.");
     const userCred = await signInWithEmailAndPassword(auth, email, password);
     const user = userCred.user;
+    window._currentUser = user;
     try {
       let data = null;
       if(db){
@@ -206,8 +240,11 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
         if(snap.exists()) data = snap.val();
       }
       if(!data){
-        const res = await fetch(`${RTDB_BASE}/users/${user.uid}.json`);
-        data = await res.json();
+        const res = await fetch(await rtdbUrl(`users/${user.uid}`));
+        if(res.ok){
+          const json = await res.json();
+          if(json && !json.error) data = json;
+        }
       }
       if(data){
         if(data.status === 'blocked'){
@@ -215,6 +252,7 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
           throw new Error("Your account has been suspended by the administrator. Contact support.");
         }
         window._currentUserProfile = data;
+        try { localStorage.setItem('ufc_mania_active_user', JSON.stringify(data)); } catch(e){}
       }
     } catch(err) {
       if(err.message.includes("suspended")) throw err;
@@ -242,10 +280,18 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
       try { await updateProfile(auth.currentUser, { displayName: updates.displayName }); }catch(e){}
     }
     const upd = { ...updates, updatedAt: Date.now() };
+    let sdkOk = false;
     try {
-      if(db) await update(ref(db, `users/${uid}`), upd);
-      await fetch(`${RTDB_BASE}/users/${uid}.json`, { method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify(upd) });
+      if(db){
+        await update(ref(db, `users/${uid}`), upd);
+        sdkOk = true;
+      }
     }catch(e){}
+    if(!sdkOk){
+      try {
+        await fetch(await rtdbUrl(`users/${uid}`), { method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify(upd) });
+      }catch(e){}
+    }
     window._currentUserProfile = { ...(window._currentUserProfile || {}), ...updates };
   };
 
@@ -253,17 +299,27 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
     if(!auth || !auth.currentUser) return [];
     const uid = auth.currentUser.uid;
     const userEmail = auth.currentUser.email;
+    const isAdmin = isAdminUser();
     try {
       let ordersObj = null;
       if(db){
         try {
-          const snap = await get(ref(db, 'orders'));
+          const ordersQuery = isAdmin
+            ? ref(db, 'orders')
+            : query(ref(db, 'orders'), orderByChild('userId'), equalTo(uid));
+          const snap = await get(ordersQuery);
           if(snap.exists()) ordersObj = snap.val();
-        }catch(e){}
+        }catch(e){
+          console.warn("[Firebase RTDB] authFetchUserOrders query warning:", e?.message || e);
+        }
       }
       if(!ordersObj){
-        const res = await fetch(`${RTDB_BASE}/orders.json`);
-        ordersObj = await res.json();
+        const qp = isAdmin ? '' : `orderBy=${encodeURIComponent('"userId"')}&equalTo=${encodeURIComponent('"' + uid + '"')}`;
+        const res = await fetch(await rtdbUrl('orders', qp));
+        if(res.ok){
+          const json = await res.json();
+          if(json && !json.error) ordersObj = json;
+        }
       }
       if(!ordersObj) return [];
       const list = Object.keys(ordersObj).map(k => ({ id: k, ...ordersObj[k] }));
@@ -302,13 +358,15 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
     }
     if(!saved){
       try {
-        const res = await fetch(`${RTDB_BASE}/orders.json`, {
+        const res = await fetch(await rtdbUrl('orders'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(fullOrder)
         });
-        const d = await res.json();
-        console.log("[Firebase RTDB REST] Order saved with key:", d.name);
+        if(res.ok){
+          const d = await res.json();
+          console.log("[Firebase RTDB REST] Order saved with key:", d?.name);
+        }
       }catch(err){
         console.error("[Firebase] Error saving order to RTDB:", err);
       }
@@ -319,12 +377,17 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
       try {
         let uData = null;
         if(db){
-          const snap = await get(child(ref(db), `users/${currentUid}`));
-          if(snap.exists()) uData = snap.val();
+          try {
+            const snap = await get(child(ref(db), `users/${currentUid}`));
+            if(snap.exists()) uData = snap.val();
+          }catch(e){}
         }
         if(!uData){
-          const res = await fetch(`${RTDB_BASE}/users/${currentUid}.json`);
-          uData = await res.json();
+          const res = await fetch(await rtdbUrl(`users/${currentUid}`));
+          if(res.ok){
+            const json = await res.json();
+            if(json && !json.error) uData = json;
+          }
         }
         if(uData){
           const newTotals = {
@@ -334,8 +397,13 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
           };
           if(orderData.address?.mobile && !uData.phone) newTotals.phone = orderData.address.mobile;
           if(orderData.address && (!uData.address || !uData.address.house)) newTotals.address = orderData.address;
-          if(db) update(ref(db, `users/${currentUid}`), newTotals).catch(()=>{});
-          fetch(`${RTDB_BASE}/users/${currentUid}.json`, { method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify(newTotals) }).catch(()=>{});
+          let statsOk = false;
+          if(db){
+            try { await update(ref(db, `users/${currentUid}`), newTotals); statsOk = true; }catch(e){}
+          }
+          if(!statsOk){
+            fetch(await rtdbUrl(`users/${currentUid}`), { method: 'PATCH', headers: {'Content-Type':'application/json'}, body: JSON.stringify(newTotals) }).catch(()=>{});
+          }
         }
       }catch(e){}
     }
@@ -355,7 +423,7 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
       if(db){
         push(ref(db, 'activity'), actData).catch(()=>{});
       } else {
-        fetch(`${RTDB_BASE}/activity.json`, {
+        fetch(await rtdbUrl('activity'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(actData)
@@ -364,18 +432,24 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
     }catch(e){}
   };
 
-  // Admin Operations for Realtime Database
+  // Admin Operations for Realtime Database (Secured by Firebase Auth + Admin Email)
   window.adminFetchOrders = async function() {
     let data = null;
     if(db){
       try {
         const snap = await get(ref(db, 'orders'));
         if(snap.exists()) data = snap.val();
-      }catch(e){}
+      }catch(e){
+        console.warn("[Firebase RTDB] adminFetchOrders SDK warning:", e?.message || e);
+      }
     }
     if(!data){
-      const res = await fetch(`${RTDB_BASE}/orders.json`);
-      data = await res.json();
+      const res = await fetch(await rtdbUrl('orders'));
+      const json = await res.json();
+      if(!res.ok || (json && json.error)){
+        throw new Error(json?.error || `HTTP ${res.status}: Permission denied`);
+      }
+      data = json;
     }
     if(!data) return [];
     const list = Object.keys(data).map(k => ({ id: k, ...data[k] }));
@@ -384,26 +458,38 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
   };
 
   window.adminUpdateOrderStatus = async function(orderKey, newStatus) {
+    let sdkOk = false;
     try {
-      if(db) await update(ref(db, `orders/${orderKey}`), { status: newStatus });
-      await fetch(`${RTDB_BASE}/orders/${orderKey}.json`, {
+      if(db){
+        await update(ref(db, `orders/${orderKey}`), { status: newStatus });
+        sdkOk = true;
+      }
+    }catch(sdkErr){
+      console.warn("[Firebase RTDB] SDK order status update failed, trying REST:", sdkErr?.message || sdkErr);
+    }
+    if(!sdkOk){
+      const res = await fetch(await rtdbUrl(`orders/${encodeURIComponent(orderKey)}`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: newStatus })
       });
-    }catch(e){
-      console.error("Order status update failed:", e);
-      throw e;
+      if(!res.ok) throw new Error(`Order status update failed (${res.status})`);
     }
   };
 
   window.adminDeleteOrder = async function(orderKey) {
+    let sdkOk = false;
     try {
-      if(db) await remove(ref(db, `orders/${orderKey}`));
-      await fetch(`${RTDB_BASE}/orders/${orderKey}.json`, { method: 'DELETE' });
-    }catch(e){
-      console.error("Order delete failed:", e);
-      throw e;
+      if(db){
+        await remove(ref(db, `orders/${orderKey}`));
+        sdkOk = true;
+      }
+    }catch(sdkErr){
+      console.warn("[Firebase RTDB] SDK order delete failed, trying REST:", sdkErr?.message || sdkErr);
+    }
+    if(!sdkOk){
+      const res = await fetch(await rtdbUrl(`orders/${encodeURIComponent(orderKey)}`), { method: 'DELETE' });
+      if(!res.ok) throw new Error(`Order delete failed (${res.status})`);
     }
   };
 
@@ -416,8 +502,12 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
       }catch(e){}
     }
     if(!data){
-      const res = await fetch(`${RTDB_BASE}/activity.json`);
-      data = await res.json();
+      const res = await fetch(await rtdbUrl('activity'));
+      const json = await res.json();
+      if(!res.ok || (json && json.error)){
+        throw new Error(json?.error || `HTTP ${res.status}: Permission denied`);
+      }
+      data = json;
     }
     if(!data) return [];
     const list = Object.keys(data).map(k => ({ id: k, ...data[k] }));
@@ -434,8 +524,12 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
       }catch(e){}
     }
     if(!data){
-      const res = await fetch(`${RTDB_BASE}/users.json`);
-      data = await res.json();
+      const res = await fetch(await rtdbUrl('users'));
+      const json = await res.json();
+      if(!res.ok || (json && json.error)){
+        throw new Error(json?.error || `HTTP ${res.status}: Permission denied`);
+      }
+      data = json;
     }
     if(!data) return [];
     const list = Object.keys(data).map(k => ({ id: k, uid: k, ...data[k] }));
@@ -460,7 +554,7 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
 
     if(!cloudVideos){
       try {
-        const res = await fetch(`${RTDB_BASE}/fight_videos.json`);
+        const res = await fetch(await rtdbUrl('fight_videos'));
         if(res.ok){
           const json = await res.json();
           if(json && !json.error) cloudVideos = json;
@@ -470,7 +564,7 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
 
     if(!cloudDeleted){
       try {
-        const res = await fetch(`${RTDB_BASE}/fight_videos_deleted.json`);
+        const res = await fetch(await rtdbUrl('fight_videos_deleted'));
         if(res.ok){
           const json = await res.json();
           if(json && !json.error) cloudDeleted = json;
@@ -559,12 +653,12 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
         }
       }
       if(!sdkSaved){
-        await fetch(`${RTDB_BASE}/fight_videos/${encodeURIComponent(vidKey)}.json`, {
+        await fetch(await rtdbUrl(`fight_videos/${encodeURIComponent(vidKey)}`), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         }).catch(()=>{});
-        await fetch(`${RTDB_BASE}/fight_videos_deleted/${encodeURIComponent(vidKey)}.json`, { method: 'DELETE' }).catch(()=>{});
+        await fetch(await rtdbUrl(`fight_videos_deleted/${encodeURIComponent(vidKey)}`), { method: 'DELETE' }).catch(()=>{});
       }
     }catch(e){
       console.warn("Cloud fight save warning:", e);
@@ -602,8 +696,8 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
         }
       }
       if(!sdkDeleted){
-        await fetch(`${RTDB_BASE}/fight_videos/${encodeURIComponent(keyStr)}.json`, { method: 'DELETE' }).catch(()=>{});
-        await fetch(`${RTDB_BASE}/fight_videos_deleted/${encodeURIComponent(keyStr)}.json`, {
+        await fetch(await rtdbUrl(`fight_videos/${encodeURIComponent(keyStr)}`), { method: 'DELETE' }).catch(()=>{});
+        await fetch(await rtdbUrl(`fight_videos_deleted/${encodeURIComponent(keyStr)}`), {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(true)
@@ -632,44 +726,72 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
     }catch(e){}
 
     try {
+      let delOk = false;
       if(db){
-        await remove(ref(db, 'fight_videos_deleted')).catch(()=>{});
+        try {
+          await remove(ref(db, 'fight_videos_deleted'));
+          delOk = true;
+        }catch(e){}
       }
-      await fetch(`${RTDB_BASE}/fight_videos_deleted.json`, { method: 'DELETE' }).catch(()=>{});
+      if(!delOk){
+        await fetch(await rtdbUrl('fight_videos_deleted'), { method: 'DELETE' }).catch(()=>{});
+      }
     }catch(e){}
     return restored;
   };
 
   window.adminUpdateUserStatus = async function(uid, newStatus) {
+    let sdkOk = false;
     try {
-      if(db) await update(ref(db, `users/${uid}`), { status: newStatus });
-      await fetch(`${RTDB_BASE}/users/${uid}.json`, {
+      if(db){
+        await update(ref(db, `users/${uid}`), { status: newStatus });
+        sdkOk = true;
+      }
+    }catch(sdkErr){
+      console.warn("[Firebase RTDB] SDK user status update failed, trying REST:", sdkErr?.message || sdkErr);
+    }
+    if(!sdkOk){
+      const res = await fetch(await rtdbUrl(`users/${encodeURIComponent(uid)}`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: newStatus })
       });
-    }catch(e){
-      console.error("User status update failed:", e);
-      throw e;
+      if(!res.ok) throw new Error(`User status update failed (${res.status})`);
     }
   };
 
   window.adminSaveUserNotes = async function(uid, notes) {
+    let sdkOk = false;
     try {
-      if(db) await update(ref(db, `users/${uid}`), { adminNotes: notes });
-      await fetch(`${RTDB_BASE}/users/${uid}.json`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ adminNotes: notes })
-      });
+      if(db){
+        await update(ref(db, `users/${uid}`), { adminNotes: notes });
+        sdkOk = true;
+      }
     }catch(e){}
+    if(!sdkOk){
+      try {
+        await fetch(await rtdbUrl(`users/${encodeURIComponent(uid)}`), {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ adminNotes: notes })
+        });
+      }catch(e){}
+    }
   };
 
   window.adminDeleteUserDoc = async function(uid) {
+    let sdkOk = false;
     try {
-      if(db) await remove(ref(db, `users/${uid}`));
-      await fetch(`${RTDB_BASE}/users/${uid}.json`, { method: 'DELETE' });
+      if(db){
+        await remove(ref(db, `users/${uid}`));
+        sdkOk = true;
+      }
     }catch(e){}
+    if(!sdkOk){
+      try {
+        await fetch(await rtdbUrl(`users/${encodeURIComponent(uid)}`), { method: 'DELETE' });
+      }catch(e){}
+    }
   };
 </script>
 <style>
@@ -7525,61 +7647,183 @@ window.handleCustomerSignOut = async function(){
 };
 
 // ============================================================================
-// ADMIN PANEL (MANAGED VIA FIREBASE REALTIME DB & SECURE PASSWORD)
+// ADMIN PANEL (SECURED VIA FIREBASE AUTH + AUTHORIZED ADMIN GMAIL)
 // ============================================================================
-const ADMIN_SECRET = 'terechachakaufcdata5874';
+const ADMIN_AUTH_EMAIL = window.ADMIN_EMAIL || 'ys3517859@gmail.com';
 let adminActiveTab = 'orders';
 let adminCachedOrders = [];
 let adminCachedActivity = [];
 let adminCachedUsers = [];
+let adminCloudPermError = null;
+let adminSetupMode = false;
 
 function isAdminAuthenticated(){
-  return sessionStorage.getItem('ufc_admin_auth') === 'true';
+  const u = window._firebaseAuth?.currentUser;
+  return !!(u && u.email && u.email.toLowerCase() === ADMIN_AUTH_EMAIL.toLowerCase());
 }
 
+window.toggleAdminLoginMode = function(isSetup){
+  adminSetupMode = !!isSetup;
+  renderAdminLogin();
+};
+
+window.handleAdminForgotPassword = async function(){
+  const errBox = document.getElementById('adminLoginErr');
+  try {
+    if(!window.authSendPasswordReset) throw new Error('Firebase Auth unavailable.');
+    await window.authSendPasswordReset(ADMIN_AUTH_EMAIL);
+    showToast(`Password reset link sent to ${ADMIN_AUTH_EMAIL}! Check Inbox/Spam.`, 'success');
+    if(errBox){
+      errBox.style.color = '#34d399';
+      errBox.textContent = `Password reset email sent to ${ADMIN_AUTH_EMAIL}.`;
+      errBox.style.display = 'block';
+    }
+  }catch(err){
+    if(errBox){
+      errBox.style.color = 'var(--loss)';
+      errBox.textContent = 'Could not send reset email: ' + (err.message || '').replace('Firebase: ', '');
+      errBox.style.display = 'block';
+    }
+  }
+};
+
 function renderAdminLogin(){
+  const signedInNonAdmin = window._currentUser && window._currentUser.email && window._currentUser.email.toLowerCase() !== ADMIN_AUTH_EMAIL.toLowerCase();
+
   app.innerHTML = `
-  <section class="pad wrap" style="max-width:480px;margin:60px auto;">
+  <section class="pad wrap" style="max-width:490px;margin:60px auto;">
     <div class="adminCard" style="text-align:center;">
-      <div style="display:inline-flex;align-items:center;justify-content:center;width:64px;height:64px;background:rgba(224,16,43,0.15);border:1px solid rgba(224,16,43,0.4);border-radius:50%;margin-bottom:18px;">
-        <span style="font-size:28px;">🔒</span>
+      <div style="display:inline-flex;align-items:center;justify-content:center;width:64px;height:64px;background:rgba(224,16,43,0.15);border:1px solid rgba(224,16,43,0.4);border-radius:50%;margin-bottom:16px;">
+        <span style="font-size:28px;">🔐</span>
       </div>
-      <h2 style="font-family:'Oswald',sans-serif;font-size:28px;text-transform:uppercase;letter-spacing:1px;margin:0 0 6px;">UFC Mania Admin</h2>
-      <p style="color:var(--muted);font-size:13.5px;margin-bottom:24px;">Enter the administrator master key to manage live orders and site activity.</p>
-      
-      <form id="adminLoginForm" onsubmit="handleAdminLogin(event)">
-        <div style="margin-bottom:18px;text-align:left;">
-          <label style="display:block;font-size:12px;color:var(--muted);text-transform:uppercase;font-weight:700;margin-bottom:6px;letter-spacing:0.5px;">Master Password</label>
-          <input type="password" id="adminPasswordInput" placeholder="Enter master key..." required style="width:100%;box-sizing:border-box;background:#0d0d12;border:1px solid var(--line);border-radius:8px;padding:12px 14px;color:#fff;font-size:15px;outline:none;" autocomplete="current-password" autofocus>
+      <div style="display:inline-block;padding:3px 10px;background:rgba(230,175,46,0.16);border:1px solid rgba(230,175,46,0.35);border-radius:20px;font-size:11px;font-family:'Oswald',sans-serif;letter-spacing:1px;color:var(--gold);text-transform:uppercase;margin-bottom:10px;">
+        FIREBASE AUTH PROTECTED
+      </div>
+      <h2 style="font-family:'Oswald',sans-serif;font-size:28px;text-transform:uppercase;letter-spacing:1px;margin:0 0 6px;">
+        ${adminSetupMode ? 'SETUP ADMIN ACCOUNT' : 'UFC MANIA ADMIN'}
+      </h2>
+      <p style="color:var(--muted);font-size:13.5px;margin-bottom:20px;line-height:1.5;">
+        ${adminSetupMode
+          ? `Create the Firebase Admin login password for <b>${ADMIN_AUTH_EMAIL}</b> (first-time setup only).`
+          : `Sign in with your authorized Admin Gmail to access orders, customer accounts, and fight streams.`}
+      </p>
+
+      ${signedInNonAdmin ? `
+        <div style="background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);color:#fbbf24;border-radius:8px;padding:10px 12px;font-size:12.5px;margin-bottom:16px;text-align:left;">
+          Currently signed in as <b>${window._currentUser.email}</b> (Customer). Sign in below as <b>${ADMIN_AUTH_EMAIL}</b> to open Admin Panel.
         </div>
-        <div id="adminLoginErr" style="color:var(--loss);font-size:13px;margin-bottom:14px;display:none;font-weight:600;"></div>
-        <button type="submit" class="btn btn-primary" style="width:100%;padding:13px;font-size:15px;font-weight:700;">UNLOCK ADMIN DASHBOARD</button>
+      ` : ''}
+
+      <form id="adminLoginForm" onsubmit="handleAdminLogin(event)">
+        <div style="margin-bottom:14px;text-align:left;">
+          <label style="display:block;font-size:12px;color:var(--muted);text-transform:uppercase;font-weight:700;margin-bottom:6px;letter-spacing:0.5px;">Authorized Admin Gmail</label>
+          <input type="email" id="adminEmailInput" value="${ADMIN_AUTH_EMAIL}" readonly style="width:100%;box-sizing:border-box;background:rgba(255,255,255,0.04);border:1px solid var(--line);border-radius:8px;padding:11px 14px;color:var(--gold);font-size:14.5px;font-weight:600;outline:none;cursor:not-allowed;" autocomplete="email">
+        </div>
+        <div style="margin-bottom:18px;text-align:left;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <label style="font-size:12px;color:var(--muted);text-transform:uppercase;font-weight:700;letter-spacing:0.5px;">
+              ${adminSetupMode ? 'Create Password (min 6 chars)' : 'Firebase Account Password'}
+            </label>
+            ${!adminSetupMode ? `<a href="javascript:void(0)" onclick="handleAdminForgotPassword()" style="font-size:11.5px;color:var(--gold);text-decoration:none;">Forgot password?</a>` : ''}
+          </div>
+          <input type="password" id="adminPasswordInput" placeholder="${adminSetupMode ? 'Choose a strong password...' : 'Enter your Firebase password...'}" minlength="6" required style="width:100%;box-sizing:border-box;background:#0d0d12;border:1px solid var(--line);border-radius:8px;padding:12px 14px;color:#fff;font-size:15px;outline:none;" autocomplete="${adminSetupMode ? 'new-password' : 'current-password'}" autofocus>
+        </div>
+        <div id="adminLoginErr" style="color:var(--loss);font-size:13px;margin-bottom:14px;display:none;font-weight:600;text-align:left;"></div>
+        <button type="submit" id="adminLoginSubmitBtn" class="btn btn-primary" style="width:100%;padding:13px;font-size:15px;font-weight:700;">
+          ${adminSetupMode ? 'CREATE ADMIN ACCOUNT &amp; UNLOCK' : 'SIGN IN &amp; UNLOCK ADMIN'}
+        </button>
       </form>
 
-      <div style="margin-top:20px;border-top:1px solid var(--line);padding-top:16px;">
+      <div style="margin-top:16px;font-size:12.5px;color:var(--muted);">
+        ${adminSetupMode
+          ? `Already created account for ${ADMIN_AUTH_EMAIL}? <a href="javascript:void(0)" onclick="toggleAdminLoginMode(false)" style="color:var(--gold);font-weight:600;">Back to Sign In</a>`
+          : `First time setting up Admin Gmail? <a href="javascript:void(0)" onclick="toggleAdminLoginMode(true)" style="color:var(--gold);font-weight:600;">Create Admin Password →</a>`}
+      </div>
+
+      <div style="margin-top:18px;border-top:1px solid var(--line);padding-top:14px;">
         <a href="javascript:void(0)" onclick="navigateTo('/')" style="color:var(--muted);font-size:13px;text-decoration:none;">← Return to Website</a>
       </div>
     </div>
   </section>`;
 }
 
-window.handleAdminLogin = function(e){
+window.handleAdminLogin = async function(e){
   e.preventDefault();
-  const pass = document.getElementById('adminPasswordInput').value.trim();
+  const email = (document.getElementById('adminEmailInput')?.value || ADMIN_AUTH_EMAIL).trim();
+  const pass = document.getElementById('adminPasswordInput')?.value || '';
   const errBox = document.getElementById('adminLoginErr');
-  if(pass === ADMIN_SECRET){
+  const btn = document.getElementById('adminLoginSubmitBtn');
+  if(errBox) errBox.style.display = 'none';
+
+  if(email.toLowerCase() !== ADMIN_AUTH_EMAIL.toLowerCase()){
+    if(errBox){
+      errBox.style.color = 'var(--loss)';
+      errBox.textContent = `Only ${ADMIN_AUTH_EMAIL} is authorized as Admin.`;
+      errBox.style.display = 'block';
+    }
+    return;
+  }
+
+  if(!window.authSignIn || !window.authSignUp){
+    if(errBox){
+      errBox.style.color = 'var(--loss)';
+      errBox.textContent = 'Firebase Authentication failed to load. Check your internet connection and reload.';
+      errBox.style.display = 'block';
+    }
+    return;
+  }
+
+  if(btn){
+    btn.disabled = true;
+    btn.textContent = adminSetupMode ? 'Creating Admin Account...' : 'Verifying Firebase Admin...';
+  }
+
+  try {
+    if(adminSetupMode){
+      await window.authSignUp(ADMIN_AUTH_EMAIL, pass, 'UFC Mania Admin', '');
+      adminSetupMode = false;
+      showToast('Admin Firebase account created & signed in!', 'success');
+    } else {
+      await window.authSignIn(ADMIN_AUTH_EMAIL, pass);
+      showToast('Verified Admin access granted!', 'success');
+    }
     sessionStorage.setItem('ufc_admin_auth', 'true');
-    showToast('Admin access granted', 'success');
+    if(typeof updateNavAuthUI === 'function') updateNavAuthUI();
     renderAdminPanel();
-  } else {
-    errBox.textContent = 'Invalid administrator password. Access denied.';
-    errBox.style.display = 'block';
+  } catch(err) {
+    console.error("Admin Firebase Auth error:", err);
+    const msg = err?.message || '';
+    if(errBox){
+      errBox.style.color = 'var(--loss)';
+      if(msg.includes('email-already-in-use')){
+        errBox.innerHTML = `Admin account for <b>${ADMIN_AUTH_EMAIL}</b> already exists. <a href="javascript:void(0)" onclick="toggleAdminLoginMode(false)" style="color:var(--gold);text-decoration:underline;">Switch to Sign In →</a>`;
+      } else if(msg.includes('user-not-found')){
+        errBox.innerHTML = `No Firebase account created yet for <b>${ADMIN_AUTH_EMAIL}</b>. <a href="javascript:void(0)" onclick="toggleAdminLoginMode(true)" style="color:var(--gold);text-decoration:underline;">Click "Create Admin Password" →</a>`;
+      } else if(msg.includes('wrong-password') || msg.includes('invalid-credential')){
+        errBox.innerHTML = `Incorrect password (or account not created yet). You can <a href="javascript:void(0)" onclick="handleAdminForgotPassword()" style="color:var(--gold);text-decoration:underline;">Reset Password</a> or <a href="javascript:void(0)" onclick="toggleAdminLoginMode(true)" style="color:var(--gold);text-decoration:underline;">Create Account</a> if first time.`;
+      } else {
+        errBox.textContent = msg.replace('Firebase: ', '');
+      }
+      errBox.style.display = 'block';
+    }
+  } finally {
+    if(btn){
+      btn.disabled = false;
+      btn.textContent = adminSetupMode ? 'CREATE ADMIN ACCOUNT & UNLOCK' : 'SIGN IN & UNLOCK ADMIN';
+    }
   }
 };
 
-window.handleAdminLogout = function(){
+window.handleAdminLogout = async function(){
   sessionStorage.removeItem('ufc_admin_auth');
-  showToast('Logged out of admin panel', 'info');
+  try {
+    if(window.authSignOut) await window.authSignOut();
+  }catch(e){}
+  window._currentUser = null;
+  window._currentUserProfile = null;
+  try { localStorage.removeItem('ufc_mania_active_user'); } catch(e){}
+  if(typeof updateNavAuthUI === 'function') updateNavAuthUI();
+  showToast('Logged out of Admin & Firebase session', 'info');
   navigateTo('/');
 };
 
@@ -7589,6 +7833,18 @@ window.switchAdminTab = function(tab){
 };
 
 async function renderAdminPanel(){
+  if(!window._firebaseAuthReady){
+    app.innerHTML = `
+    <section class="pad wrap" style="max-width:520px;margin:80px auto;text-align:center;">
+      <div class="adminCard">
+        <div style="font-size:30px;margin-bottom:12px;">🔐</div>
+        <div style="font-family:'Oswald',sans-serif;font-size:20px;color:var(--white);margin-bottom:8px;">VERIFYING FIREBASE ADMIN SESSION...</div>
+        <div class="skeletonBox" style="height:16px;width:70%;margin:0 auto;"></div>
+      </div>
+    </section>`;
+    return;
+  }
+
   if(!isAdminAuthenticated()){
     renderAdminLogin();
     return;
@@ -7599,9 +7855,10 @@ async function renderAdminPanel(){
     <!-- Admin Header -->
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:16px;border-bottom:1px solid var(--line);padding-bottom:20px;">
       <div>
-        <div style="display:flex;align-items:center;gap:10px;">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
           <span style="background:var(--red);color:#fff;font-size:11px;font-weight:800;padding:2px 8px;border-radius:4px;letter-spacing:1px;text-transform:uppercase;">Admin</span>
           <h1 style="font-family:'Oswald',sans-serif;font-size:32px;letter-spacing:1px;margin:0;">UFC MANIA MANAGEMENT HUB</h1>
+          <span style="background:rgba(16,185,129,0.16);color:#34d399;border:1px solid rgba(16,185,129,0.35);font-size:11px;font-weight:700;padding:2px 9px;border-radius:12px;">🔒 ${ADMIN_AUTH_EMAIL}</span>
         </div>
         <div style="color:var(--muted);font-size:13px;margin-top:4px;">Connected to Firebase Realtime Cloud DB · Project: <code style="color:var(--gold);">ufc-mania-1</code></div>
       </div>
@@ -7610,6 +7867,8 @@ async function renderAdminPanel(){
         <button onclick="handleAdminLogout()" class="btn btn-ghost" style="padding:8px 14px;font-size:13px;color:var(--loss);border-color:rgba(239,68,68,0.3);">Logout 🔒</button>
       </div>
     </div>
+
+    <div id="adminCloudStatusBanner" style="display:none;margin-top:16px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4);border-radius:10px;padding:14px 16px;color:#fca5a5;font-size:13px;line-height:1.5;"></div>
 
     <!-- Live Metrics Grid -->
     <div class="adminStatGrid" id="adminStatContainer">
@@ -7653,6 +7912,7 @@ async function renderAdminPanel(){
 async function loadAdminDashboardData(){
   const tabContent = document.getElementById('adminTabContent');
   if(!tabContent) return;
+  adminCloudPermError = null;
 
   // 1. Fetch Orders from Firebase Realtime DB
   try {
@@ -7662,6 +7922,7 @@ async function loadAdminDashboardData(){
     }
   } catch(e) {
     console.warn("Could not fetch remote Firebase orders:", e);
+    adminCloudPermError = e?.message || 'Permission denied';
   }
 
   // Fallback to locally stored last order if any
@@ -7680,6 +7941,18 @@ async function loadAdminDashboardData(){
     }
   } catch(e) {
     console.warn("Could not fetch remote Firebase users:", e);
+    if(!adminCloudPermError) adminCloudPermError = e?.message || 'Permission denied';
+  }
+
+  // Show Cloud Security / Rules notice banner if RTDB denied access
+  const statusBanner = document.getElementById('adminCloudStatusBanner');
+  if(statusBanner){
+    if(adminCloudPermError){
+      statusBanner.style.display = 'block';
+      statusBanner.innerHTML = `⚠️ <b>Firebase Database Access Blocked (${adminCloudPermError}):</b> Publish your updated Firebase Realtime Database Security Rules allowing <code>${ADMIN_AUTH_EMAIL}</code> in Firebase Console → Realtime Database → Rules, then click Refresh.`;
+    } else {
+      statusBanner.style.display = 'none';
+    }
   }
 
   // Fallback to local stored users if any
@@ -8055,9 +8328,9 @@ function renderQuickTab(){
       </div>
 
       <div style="background:rgba(255,255,255,0.02);border:1px solid var(--line);border-radius:10px;padding:18px;">
-        <div style="font-size:12px;color:var(--muted);text-transform:uppercase;font-weight:700;letter-spacing:0.5px;margin-bottom:8px;">Admin Credentials</div>
-        <div style="font-size:13.5px;color:var(--white);margin-bottom:6px;">Password: <code style="color:var(--win);font-weight:bold;">${ADMIN_SECRET}</code></div>
-        <div style="font-size:12px;color:var(--muted);">Session: Protected via Browser SessionStorage</div>
+        <div style="font-size:12px;color:var(--muted);text-transform:uppercase;font-weight:700;letter-spacing:0.5px;margin-bottom:8px;">Admin Security &amp; Access</div>
+        <div style="font-size:13.5px;color:var(--white);margin-bottom:6px;">Authorized Gmail: <code style="color:var(--win);font-weight:bold;">${ADMIN_AUTH_EMAIL}</code></div>
+        <div style="font-size:12px;color:var(--muted);">Auth Mode: Firebase Authentication ID Token Verified ✓</div>
       </div>
 
       <div style="background:rgba(255,255,255,0.02);border:1px solid var(--line);border-radius:10px;padding:18px;">
