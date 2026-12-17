@@ -683,6 +683,10 @@ src="https://www.facebook.com/tr?id=1185466460574306&ev=PageView&noscript=1"
       console.warn("Local storage fight delete warning:", e);
     }
 
+    if(typeof window.deleteLocalVideoBlob === 'function'){
+      window.deleteLocalVideoBlob(keyStr).catch(()=>{});
+    }
+
     // Best-effort Firebase sync (remove item & record deleted default ID so it never comes back on refresh)
     try {
       let sdkDeleted = false;
@@ -5345,6 +5349,195 @@ function getFightVideosList() {
 }
 window.getFightVideosList = getFightVideosList;
 
+const DIRECT_VIDEO_EXT_RE = /\.(mp4|m4v|webm|ogv|ogg|mov|mkv|avi|wmv|flv|f4v|3gp|3g2|mpeg|mpg|mp2|mpe|ts|m2ts|mts|vob|asf|divx|rm|rmvb|mxf|m3u8)([?#].*)?$/i;
+
+const VIDEO_FORMAT_ACCEPT_ATTR = "video/*,.mp4,.m4v,.webm,.ogv,.ogg,.mov,.mkv,.avi,.wmv,.flv,.f4v,.3gp,.3g2,.mpg,.mpeg,.mp2,.mpe,.ts,.m2ts,.mts,.vob,.asf,.divx,.m3u8";
+
+window._liveBlobUrls = window._liveBlobUrls || {};
+
+function getVideoExtension(urlOrName) {
+  if (!urlOrName) return '';
+  const clean = String(urlOrName).split('?')[0].split('#')[0].trim();
+  const m = clean.match(/\.([a-zA-Z0-9]{2,5})$/);
+  return m ? m[1].toLowerCase() : '';
+}
+
+function detectVideoFormatLabel(vOrUrl, mimeHint = '') {
+  if (vOrUrl && typeof vOrUrl === 'object') {
+    if (vOrUrl.videoFormat) return String(vOrUrl.videoFormat).toUpperCase();
+    const extObj = getVideoExtension(vOrUrl.fileName || vOrUrl.videoUrl || '');
+    if (extObj) return extObj === 'm3u8' ? 'HLS' : extObj.toUpperCase();
+    mimeHint = vOrUrl.mimeType || mimeHint;
+    vOrUrl = vOrUrl.videoUrl || '';
+  }
+  const str = String(vOrUrl || '').trim();
+  const ext = getVideoExtension(str);
+  if (ext) return ext === 'm3u8' ? 'HLS' : ext.toUpperCase();
+  if (mimeHint && mimeHint.includes('/')) {
+    const sub = mimeHint.split('/')[1].split(';')[0].replace(/^x-/, '').toUpperCase();
+    if (sub === 'QUICKTIME') return 'MOV';
+    if (sub === 'MATROSKA') return 'MKV';
+    if (sub === 'MSVIDEO') return 'AVI';
+    return sub;
+  }
+  const lower = str.toLowerCase();
+  if (lower.includes('youtu')) return 'YOUTUBE';
+  if (lower.includes('vimeo.com')) return 'VIMEO';
+  if (lower.includes('dailymotion.com') || lower.includes('dai.ly')) return 'DAILYMOTION';
+  if (lower.includes('streamable.com')) return 'STREAMABLE';
+  if (lower.includes('drive.google.com')) return 'GDRIVE';
+  return 'VIDEO';
+}
+
+function isHlsStreamUrl(url) {
+  return /\.m3u8([?#].*)?$/i.test(String(url || '').trim());
+}
+
+function isDirectVideoSource(video) {
+  if (!video) return false;
+  if (video.sourceType === 'file') return true;
+  const url = String(video.videoUrl || '').trim();
+  if (!url) return false;
+  if (url.startsWith('blob:') || url.startsWith('data:video/') || url.startsWith('idb://')) return true;
+  return DIRECT_VIDEO_EXT_RE.test(url);
+}
+
+// IndexedDB persistence for local device video uploads (all video formats, survives refresh)
+function openFightVideoIdb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = indexedDB.open('UFCManiaVideoStore', 1);
+    req.onupgradeneeded = (e) => {
+      const idb = e.target.result;
+      if (!idb.objectStoreNames.contains('videos')) {
+        idb.createObjectStore('videos', { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = (e) => resolve(e.target.result);
+    req.onerror = (e) => reject(e.target.error || new Error('IndexedDB open failed'));
+  });
+}
+
+window.saveLocalVideoBlob = async function(videoId, file) {
+  try {
+    const idb = await openFightVideoIdb();
+    await new Promise((resolve, reject) => {
+      const tx = idb.transaction(['videos'], 'readwrite');
+      tx.objectStore('videos').put({
+        id: String(videoId),
+        blob: file,
+        fileName: file.name || ('video.' + (getVideoExtension(file.name) || 'mp4')),
+        mimeType: file.type || '',
+        size: file.size || 0,
+        savedAt: Date.now()
+      });
+      tx.oncomplete = () => resolve();
+      tx.onerror = (ev) => reject(ev.target.error);
+    });
+    window._liveBlobUrls[String(videoId)] = URL.createObjectURL(file);
+    return true;
+  } catch (err) {
+    console.warn('[VideoIDB] Save warning:', err);
+    return false;
+  }
+};
+
+window.getLocalVideoBlobUrl = async function(videoId) {
+  const key = String(videoId).replace(/^idb:\/\//, '');
+  if (window._liveBlobUrls[key]) return window._liveBlobUrls[key];
+  try {
+    const idb = await openFightVideoIdb();
+    const rec = await new Promise((resolve, reject) => {
+      const tx = idb.transaction(['videos'], 'readonly');
+      const req = tx.objectStore('videos').get(key);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = (ev) => reject(ev.target.error);
+    });
+    if (rec && rec.blob) {
+      const objUrl = URL.createObjectURL(rec.blob);
+      window._liveBlobUrls[key] = objUrl;
+      return objUrl;
+    }
+  } catch (err) {
+    console.warn('[VideoIDB] Read warning:', err);
+  }
+  return '';
+};
+
+window.deleteLocalVideoBlob = async function(videoId) {
+  const key = String(videoId).replace(/^idb:\/\//, '');
+  if (window._liveBlobUrls[key]) {
+    try { URL.revokeObjectURL(window._liveBlobUrls[key]); } catch (e) {}
+    delete window._liveBlobUrls[key];
+  }
+  try {
+    const idb = await openFightVideoIdb();
+    await new Promise((resolve) => {
+      const tx = idb.transaction(['videos'], 'readwrite');
+      tx.objectStore('videos').delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch (e) {}
+};
+
+function probeLocalVideoFile(file) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const v = document.createElement('video');
+    v.preload = 'metadata';
+    v.muted = true;
+    v.playsInline = true;
+    let settled = false;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { URL.revokeObjectURL(url); } catch (e) {}
+      resolve(res);
+    };
+    const timer = setTimeout(() => finish({ playable: false, durationText: '', thumbnail: '' }), 4500);
+
+    v.onloadedmetadata = () => {
+      const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+      const mins = Math.floor(dur / 60);
+      const secs = Math.floor(dur % 60);
+      const durationText = dur > 0 ? `${mins}:${secs < 10 ? '0' : ''}${secs}` : '';
+      try {
+        v.currentTime = dur > 2 ? 1.5 : Math.max(0, dur * 0.25);
+      } catch (e) {
+        finish({ playable: true, durationText, thumbnail: '' });
+      }
+    };
+    v.onseeked = () => {
+      let thumb = '';
+      try {
+        if (v.videoWidth > 0 && v.videoHeight > 0) {
+          const canvas = document.createElement('canvas');
+          const scale = Math.min(1, 420 / v.videoWidth);
+          canvas.width = Math.max(160, Math.round(v.videoWidth * scale));
+          canvas.height = Math.max(90, Math.round(v.videoHeight * scale));
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(v, 0, 0, canvas.width, canvas.height);
+          thumb = canvas.toDataURL('image/jpeg', 0.72);
+        }
+      } catch (e) {}
+      const dur = isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+      const mins = Math.floor(dur / 60);
+      const secs = Math.floor(dur % 60);
+      const durationText = dur > 0 ? `${mins}:${secs < 10 ? '0' : ''}${secs}` : '';
+      finish({ playable: true, durationText, thumbnail: thumb });
+    };
+    v.onerror = () => {
+      finish({ playable: false, durationText: '', thumbnail: '' });
+    };
+    v.src = url;
+  });
+}
+
 function extractVideoEmbedUrl(url) {
   if (!url) return '';
   if (url.includes('youtube.com/embed/') || url.includes('youtube-nocookie.com/embed/')) {
@@ -5353,7 +5546,7 @@ function extractVideoEmbedUrl(url) {
     }
     return url;
   }
-  const watchMatch = url.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+  const watchMatch = url.match(/[?&]v=([a-zA-Z0-9_-]{11})/) || url.match(/youtube\.com\/(?:shorts|live)\/([a-zA-Z0-9_-]{11})/);
   if (watchMatch) {
     return `https://www.youtube-nocookie.com/embed/${watchMatch[1]}?autoplay=1&rel=0`;
   }
@@ -5365,17 +5558,108 @@ function extractVideoEmbedUrl(url) {
   if (vimeoMatch) {
     return `https://player.vimeo.com/video/${vimeoMatch[1]}?autoplay=1`;
   }
+  const dmMatch = url.match(/(?:dailymotion\.com\/video|dai\.ly)\/([a-zA-Z0-9]+)/);
+  if (dmMatch) {
+    return `https://www.dailymotion.com/embed/video/${dmMatch[1]}?autoplay=1`;
+  }
+  const streamableMatch = url.match(/streamable\.com\/([a-zA-Z0-9]+)/);
+  if (streamableMatch) {
+    return `https://streamable.com/e/${streamableMatch[1]}?autoplay=1`;
+  }
+  const gdriveMatch = url.match(/drive\.google\.com\/file\/d\/([^/]+)/);
+  if (gdriveMatch) {
+    return `https://drive.google.com/file/d/${gdriveMatch[1]}/preview`;
+  }
   return url;
 }
 
 function extractYouTubeThumb(url) {
   if (!url) return '';
-  const match = url.match(/[?&]v=([a-zA-Z0-9_-]{11})/) || url.match(/youtu\.be\/([a-zA-Z0-9_-]{11})/) || url.match(/embed\/([a-zA-Z0-9_-]{11})/);
+  const match = url.match(/[?&]v=([a-zA-Z0-9_-]{11})/) || url.match(/youtu\.be\/([a-zA-Z0-9_-]{11})/) || url.match(/(?:embed|shorts|live)\/([a-zA-Z0-9_-]{11})/);
   if (match) {
     return `https://img.youtube.com/vi/${match[1]}/hqdefault.jpg`;
   }
   return '';
 }
+
+window.handleVideoPlaybackError = function(videoId) {
+  const errBox = document.getElementById('ufcVideoFormatFallback');
+  const videoEl = document.getElementById('ufcCinemaVideo');
+  const loader = document.getElementById('ufcVideoLoader');
+  if (loader) loader.style.display = 'none';
+  if (videoEl) videoEl.style.display = 'none';
+  const v = getFightVideosList().find(x => String(x.id) === String(videoId));
+  const fmt = detectVideoFormatLabel(v || '');
+  const srcUrl = (v && window._liveBlobUrls[String(v.id)]) || (v && v.videoUrl && !v.videoUrl.startsWith('idb://') ? v.videoUrl : '');
+  const msgEl = document.getElementById('ufcVideoErrorDetails');
+  const dlBtn = document.getElementById('ufcVideoDownloadFallback');
+  if (msgEl) {
+    msgEl.textContent = v && String(v.videoUrl || '').startsWith('idb://') && !srcUrl
+      ? `This ${fmt} video was saved on a different browser/device's local storage. Upload a hosted link for multi-device streaming.`
+      : `Your browser could not natively decode this ${fmt} video container/codec. You can download it to play locally in VLC/MX Player.`;
+  }
+  if (dlBtn) {
+    if (srcUrl) {
+      dlBtn.href = srcUrl;
+      dlBtn.download = (v && v.fileName) || `ufc-fight.${getVideoExtension(v?.fileName || v?.videoUrl) || 'mp4'}`;
+      dlBtn.style.display = 'inline-flex';
+    } else {
+      dlBtn.style.display = 'none';
+    }
+  }
+  if (errBox) errBox.style.display = 'flex';
+};
+
+window.initCinemaVideoPlayer = async function(videoObj) {
+  const videoEl = document.getElementById('ufcCinemaVideo');
+  const loader = document.getElementById('ufcVideoLoader');
+  if (!videoEl || !videoObj) return;
+
+  let resolvedSrc = String(videoObj.videoUrl || '');
+  if (resolvedSrc.startsWith('idb://')) {
+    if (loader) loader.style.display = 'flex';
+    resolvedSrc = await window.getLocalVideoBlobUrl(videoObj.id);
+    if (!resolvedSrc) {
+      window.handleVideoPlaybackError(videoObj.id);
+      return;
+    }
+  }
+
+  if (loader) loader.style.display = 'none';
+
+  if (isHlsStreamUrl(resolvedSrc)) {
+    if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+      videoEl.src = resolvedSrc;
+      videoEl.play().catch(()=>{});
+    } else {
+      try {
+        if (!window.Hls) {
+          await new Promise((res, rej) => {
+            const s = document.createElement('script');
+            s.src = 'https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js';
+            s.onload = res;
+            s.onerror = rej;
+            document.head.appendChild(s);
+          });
+        }
+        if (window.Hls && window.Hls.isSupported()) {
+          const hls = new window.Hls();
+          hls.loadSource(resolvedSrc);
+          hls.attachMedia(videoEl);
+          hls.on(window.Hls.Events.MANIFEST_PARSED, () => videoEl.play().catch(()=>{}));
+          hls.on(window.Hls.Events.ERROR, (_ev, data) => {
+            if (data && data.fatal) window.handleVideoPlaybackError(videoObj.id);
+          });
+          return;
+        }
+      } catch (e) {}
+      videoEl.src = resolvedSrc;
+    }
+  } else {
+    videoEl.src = resolvedSrc;
+    videoEl.play().catch(()=>{});
+  }
+};
 
 // ---------------- Stream Gate Modal (Triggered for Unregistered / Guest Users) ----------------
 window.openStreamGateModal = function(videoId) {
@@ -5528,7 +5812,10 @@ function renderFightsStream(queryStr) {
               NOW PLAYING: ${activeVideo.event}
             </span>
           </div>
-          <div style="display:flex;gap:8px;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <span style="font-size:12px;background:rgba(230,175,46,0.16);color:var(--gold);padding:4px 10px;border-radius:6px;font-weight:700;">
+              ${detectVideoFormatLabel(activeVideo)}
+            </span>
             <span style="font-size:12px;background:rgba(255,255,255,0.06);padding:4px 10px;border-radius:6px;color:var(--muted);">
               ⏱ ${activeVideo.duration}
             </span>
@@ -5542,11 +5829,20 @@ function renderFightsStream(queryStr) {
         <div class="cinemaPlayerWrap" style="position:relative;width:100%;padding-top:56.25%;background:#0a0c10;border-radius:14px;overflow:hidden;border:1px solid rgba(224,16,43,0.35);box-shadow:0 0 35px rgba(224,16,43,0.22);">
           ${isLoggedIn ? `
             <!-- Logged In: Play Video -->
-            ${activeVideo.sourceType === 'file' || activeVideo.videoUrl.match(/\.(mp4|webm)($|\?)/i) ? `
-              <video controls autoplay playsinline style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000;">
-                <source src="${activeVideo.videoUrl}" type="video/mp4">
-                Your browser does not support the video tag.
+            ${isDirectVideoSource(activeVideo) ? `
+              <div id="ufcVideoLoader" style="position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;background:#0a0c10;color:var(--muted);font-size:13px;gap:10px;z-index:2;">
+                <span style="font-size:28px;">🎬</span>
+                <span>Loading ${detectVideoFormatLabel(activeVideo)} video stream...</span>
+              </div>
+              <video id="ufcCinemaVideo" controls autoplay playsinline onerror="handleVideoPlaybackError('${String(activeVideo.id).replace(/'/g, "\\'")}')" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000;">
+                Your browser does not support playing this video format directly.
               </video>
+              <div id="ufcVideoFormatFallback" style="position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;background:radial-gradient(circle at center, rgba(24,14,18,0.96), rgba(10,12,16,0.99));z-index:3;">
+                <div style="font-size:36px;margin-bottom:10px;">🎞️</div>
+                <h3 style="font-family:'Oswald',sans-serif;font-size:22px;color:var(--white);margin:0 0 8px;">VIDEO FORMAT COMPATIBILITY NOTICE</h3>
+                <p id="ufcVideoErrorDetails" style="color:var(--muted);font-size:13.5px;max-width:460px;margin:0 0 18px;line-height:1.55;">This video format cannot be decoded natively in this browser.</p>
+                <a id="ufcVideoDownloadFallback" href="#" class="btn btn-primary" style="display:none;padding:10px 20px;font-size:13px;">Download Video to Play</a>
+              </div>
             ` : `
               <iframe src="${extractVideoEmbedUrl(activeVideo.videoUrl)}" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture" allowfullscreen style="position:absolute;inset:0;width:100%;height:100%;border:none;"></iframe>
             `}
@@ -5705,6 +6001,9 @@ function renderFightsStream(queryStr) {
   </section>`;
 
   if (watchId) {
+    if (isLoggedIn && activeVideo && isDirectVideoSource(activeVideo) && typeof window.initCinemaVideoPlayer === 'function') {
+      window.initCinemaVideoPlayer(activeVideo);
+    }
     setTimeout(() => {
       const el = document.getElementById('cinemaTheaterSection');
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -5806,7 +6105,7 @@ window.renderFightVideosTab = function() {
           FIGHT VIDEOS &amp; STREAM MANAGEMENT
         </h3>
         <p style="color:var(--muted);font-size:13px;margin:0;">
-          Add, edit, and upload fight videos with YouTube/Embed links or direct .mp4 video files. Only logged-in members can stream these replays.
+          Add, edit, and upload fight videos with streaming links or direct video files in all formats (MP4, MKV, MOV, WebM, AVI, FLV, WMV, OGV, 3GP, M4V, HLS). Only logged-in members can stream these replays.
         </p>
       </div>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
@@ -5877,7 +6176,7 @@ window.renderFightVideosTab = function() {
               </td>
               <td>
                 <div style="font-size:13px;color:var(--white);">⏱ ${v.duration}</div>
-                <div style="font-size:11.5px;color:var(--muted);text-transform:uppercase;">${v.sourceType || 'embed'}</div>
+                <div style="font-size:11px;color:var(--gold);text-transform:uppercase;font-weight:700;margin-top:2px;">${detectVideoFormatLabel(v)} · ${v.sourceType === 'file' ? 'UPLOADED FILE' : 'STREAM LINK'}</div>
               </td>
               <td style="text-align:right;">
                 <div style="display:inline-flex;gap:8px;">
@@ -6003,29 +6302,29 @@ window.renderFightVideosTab = function() {
 
         <!-- Video Source (Hybrid Choice) -->
         <div style="background:rgba(255,255,255,0.03);border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:14px;">
-          <label class="formLabel" style="margin-bottom:8px;">Video Source Type (Hybrid Option C)</label>
-          <div style="display:flex;gap:16px;margin-bottom:10px;font-size:13px;">
+          <label class="formLabel" style="margin-bottom:8px;">Video Source Type (All Video Formats Supported)</label>
+          <div style="display:flex;gap:16px;margin-bottom:10px;font-size:13px;flex-wrap:wrap;">
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
               <input type="radio" name="videoSourceType" value="link" checked onchange="toggleAdminVideoSource('link')">
-              <span>YouTube / Embed URL</span>
+              <span>Video / Embed URL (YouTube, MP4, MKV, M3U8...)</span>
             </label>
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
               <input type="radio" name="videoSourceType" value="file" onchange="toggleAdminVideoSource('file')">
-              <span>Direct Video File (.mp4)</span>
+              <span>Upload Video File (All Formats)</span>
             </label>
           </div>
 
           <div id="afvLinkBox">
-            <input type="text" id="afvUrl" class="formInput" placeholder="Paste YouTube / Vimeo / MP4 stream link..." oninput="autoPopulateThumb(this.value)">
+            <input type="text" id="afvUrl" class="formInput" placeholder="Paste YouTube, Vimeo, Dailymotion, .mp4, .mkv, .mov, .webm, .m3u8 link..." oninput="autoPopulateThumb(this.value)">
             <div style="font-size:11.5px;color:var(--muted);margin-top:4px;">
-              Auto-extracts YouTube thumbnail and creates safe responsive stream embed.
+              Supports YouTube/Shorts, Vimeo, Dailymotion, Google Drive, Streamable, HLS (.m3u8), and direct MP4/MKV/MOV/WebM/AVI links.
             </div>
           </div>
 
           <div id="afvFileBox" style="display:none;">
-            <input type="file" id="afvFileInput" accept="video/mp4,video/webm" class="formInput" onchange="handleAdminVideoFile(event)">
-            <div style="font-size:11.5px;color:var(--gold);margin-top:4px;">
-              Select .mp4 or .webm file from your device for direct HTML5 player streaming.
+            <input type="file" id="afvFileInput" accept="${VIDEO_FORMAT_ACCEPT_ATTR}" class="formInput" onchange="handleAdminVideoFile(event)">
+            <div id="afvFileStatus" style="font-size:11.5px;color:var(--gold);margin-top:6px;line-height:1.45;">
+              Supports ALL video formats: MP4, MKV, MOV, WebM, AVI, FLV, WMV, OGV, M4V, 3GP, MPEG, TS, etc.
             </div>
           </div>
         </div>
@@ -6051,7 +6350,17 @@ window.renderFightVideosTab = function() {
   `;
 };
 
+let pendingAdminVideoFile = null;
 window.openAddFightVideoModal = function() {
+  pendingAdminVideoFile = null;
+  const form = document.getElementById('addFightVideoForm');
+  if (form) form.reset();
+  if (typeof window.toggleAdminVideoSource === 'function') window.toggleAdminVideoSource('link');
+  const statusEl = document.getElementById('afvFileStatus');
+  if (statusEl) {
+    statusEl.style.color = 'var(--gold)';
+    statusEl.textContent = 'Supports ALL video formats: MP4, MKV, MOV, WebM, AVI, FLV, WMV, OGV, M4V, 3GP, MPEG, TS, etc.';
+  }
   const modal = document.getElementById('addFightVideoModal');
   if (modal) {
     modal.classList.remove('hidden');
@@ -6080,16 +6389,41 @@ window.toggleAdminVideoSource = function(type) {
   }
 };
 
-let pendingAdminVideoBlob = null;
-window.handleAdminVideoFile = function(e) {
+window.handleAdminVideoFile = async function(e) {
   const file = e.target.files?.[0];
   if (!file) return;
-  pendingAdminVideoBlob = URL.createObjectURL(file);
-  const durInput = document.getElementById('afvDuration');
-  if (durInput && (!durInput.value || durInput.value === '12:00')) {
-    durInput.value = 'Direct File';
+  const ext = getVideoExtension(file.name);
+  const fmt = detectVideoFormatLabel(file.name, file.type);
+  const looksLikeVideo = (file.type && file.type.startsWith('video/')) || DIRECT_VIDEO_EXT_RE.test('file.' + ext) || !!ext;
+  if (!looksLikeVideo) {
+    showToast('Please select a valid video file.', 'error');
+    return;
   }
-  showToast(`Selected video file: ${file.name} (${Math.round(file.size / 1024 / 1024)} MB)`, 'info');
+
+  pendingAdminVideoFile = file;
+  const sizeMB = (file.size / (1024 * 1024)).toFixed(1);
+  const statusEl = document.getElementById('afvFileStatus');
+  if (statusEl) {
+    statusEl.style.color = 'var(--gold)';
+    statusEl.innerHTML = `⏳ Analysing <b>${fmt}</b> file (<code>${file.name}</code> · ${sizeMB} MB)...`;
+  }
+
+  const probe = await probeLocalVideoFile(file);
+  const durInput = document.getElementById('afvDuration');
+  if (durInput && (!durInput.value || durInput.value === '12:00' || durInput.value === 'Direct File')) {
+    durInput.value = probe.durationText || `${fmt} File`;
+  }
+  const thumbInput = document.getElementById('afvThumb');
+  if (thumbInput && !thumbInput.value && probe.thumbnail) {
+    thumbInput.value = probe.thumbnail;
+  }
+  if (statusEl) {
+    statusEl.style.color = probe.playable ? '#34d399' : '#fbbf24';
+    statusEl.innerHTML = probe.playable
+      ? `✅ Ready: <b>${fmt}</b> (${sizeMB} MB${probe.durationText ? ' · ' + probe.durationText : ''}) — Browser playback &amp; preview verified!`
+      : `✅ Selected: <b>${fmt}</b> (${sizeMB} MB) — Saved for catalog (if browser lacks native ${fmt} codec, viewers get direct download playback).`;
+  }
+  showToast(`Loaded ${fmt} video: ${file.name} (${sizeMB} MB)`, 'info');
 };
 
 window.autoPopulateThumb = function(val) {
@@ -6116,16 +6450,24 @@ window.handleAdminSaveFight = async function(e) {
   let thumb = document.getElementById('afvThumb')?.value?.trim() || '';
 
   const isFile = document.querySelector('input[name="videoSourceType"]:checked')?.value === 'file';
+  const vidId = 'fight_' + Date.now();
   let videoUrl = '';
   let sourceType = 'embed';
+  let videoFormat = '';
+  let mimeType = '';
+  let fileName = '';
 
   if (isFile) {
-    if (!pendingAdminVideoBlob) {
-      showToast('Please select an .mp4 video file to upload.', 'error');
+    if (!pendingAdminVideoFile) {
+      showToast('Please select a video file to upload.', 'error');
       return;
     }
-    videoUrl = pendingAdminVideoBlob;
+    const storedInIdb = await window.saveLocalVideoBlob(vidId, pendingAdminVideoFile);
+    videoUrl = storedInIdb ? ('idb://' + vidId) : URL.createObjectURL(pendingAdminVideoFile);
     sourceType = 'file';
+    mimeType = pendingAdminVideoFile.type || '';
+    fileName = pendingAdminVideoFile.name || '';
+    videoFormat = detectVideoFormatLabel(fileName, mimeType);
     if (!thumb) thumb = 'images/fighters/islam-makhachev.png';
   } else {
     videoUrl = document.getElementById('afvUrl')?.value?.trim() || '';
@@ -6133,11 +6475,13 @@ window.handleAdminSaveFight = async function(e) {
       showToast('Please paste a YouTube or video stream link.', 'error');
       return;
     }
+    videoFormat = detectVideoFormatLabel(videoUrl);
+    if (isDirectVideoSource({ videoUrl })) sourceType = 'file';
     if (!thumb) thumb = extractYouTubeThumb(videoUrl) || 'images/fighters/islam-makhachev.png';
   }
 
   const newVid = {
-    id: 'fight_' + Date.now(),
+    id: vidId,
     title,
     event: eventName,
     date: dateVal,
@@ -6153,6 +6497,9 @@ window.handleAdminSaveFight = async function(e) {
     time: round,
     duration,
     sourceType,
+    videoFormat,
+    mimeType,
+    fileName,
     videoUrl,
     thumbnail: thumb,
     views: 1,
@@ -6169,8 +6516,8 @@ window.handleAdminSaveFight = async function(e) {
       localStorage.setItem('ufc_mania_fight_videos_init', '1');
       window._fightVideosCache = list;
     }
-    pendingAdminVideoBlob = null;
-    showToast('Fight video added successfully! Live for all members.', 'success');
+    pendingAdminVideoFile = null;
+    showToast(`Fight video (${videoFormat || 'VIDEO'}) added successfully!`, 'success');
     closeAddFightVideoModal();
     renderFightVideosTab();
   } catch(err) {
